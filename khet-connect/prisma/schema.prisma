@@ -1,0 +1,622 @@
+// prisma/schema.prisma
+// KhetConnect — Full Database Schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DATABASE_URL_UNPOOLED")
+}
+
+// ─────────────────────────────────────────────────────────────
+// ENUMS
+// ─────────────────────────────────────────────────────────────
+
+enum Role {
+  FARMER
+  HOTEL
+  ADMIN
+}
+
+enum ListingStatus {
+  DRAFT
+  PENDING_QC
+  ACTIVE
+  MATCHED
+  COLLECTED
+  CANCELLED
+  SECONDARY_MARKET
+}
+
+enum RequirementStatus {
+  OPEN
+  MATCHED
+  CLOSED
+  CANCELLED
+}
+
+enum BidStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  EXPIRED
+  WITHDRAWN
+}
+
+enum OrderStatus {
+  CREATED
+  COLLECTED
+  IN_STORE
+  QUALITY_PASS
+  QUALITY_FAIL
+  IN_TRANSIT
+  DELIVERED
+  PAYMENT_RELEASED
+  DISPUTED
+  CANCELLED
+}
+
+enum QualityStage {
+  STAGE_1_LISTING
+  STAGE_2A_INTAKE
+  STAGE_2B_PREDISPATCH
+}
+
+enum QualityVerdict {
+  PASS
+  FAIL
+  PARTIAL
+}
+
+enum RouteStatus {
+  PLANNED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  HELD
+  RELEASED
+  REFUNDED
+}
+
+enum NotificationType {
+  BID_RECEIVED
+  BID_ACCEPTED
+  BID_REJECTED
+  PICKUP_SCHEDULED
+  QC_RESULT
+  DELIVERED
+  PAYMENT_RELEASED
+  WEATHER_ALERT
+  PRICE_ALERT
+  ORDER_CANCELLED
+  SECONDARY_MARKET
+}
+
+enum NotificationChannel {
+  IN_APP
+  SMS
+  PUSH
+}
+
+// ─────────────────────────────────────────────────────────────
+// USER (Better Auth manages sessions; we extend with profile)
+// ─────────────────────────────────────────────────────────────
+
+model User {
+  id            String    @id @default(cuid())
+  name          String
+  email         String?   @unique
+  phone         String?   @unique
+  emailVerified Boolean   @default(false)
+  phoneVerified Boolean   @default(false)
+  image         String?
+  role          Role      @default(FARMER)
+  isVerified    Boolean   @default(false)  // KYC badge
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  // Better Auth relations
+  sessions      Session[]
+  accounts      Account[]
+
+  // Profile relations
+  farmerProfile FarmerProfile?
+  hotelProfile  HotelProfile?
+
+  // Activity relations
+  qualityChecksPerformed QualityCheck[] @relation("QCPerformedBy")
+  reviewsGiven           Review[]       @relation("ReviewGiven")
+  reviewsReceived        Review[]       @relation("ReviewReceived")
+  notifications          Notification[]
+  auditLogs              AuditLog[]
+
+  @@map("users")
+}
+
+// Better Auth tables
+model Session {
+  id        String   @id @default(cuid())
+  userId    String
+  token     String   @unique
+  expiresAt DateTime
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("sessions")
+}
+
+model Account {
+  id                    String    @id @default(cuid())
+  userId                String
+  accountId             String
+  providerId            String
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("accounts")
+}
+
+model Verification {
+  id         String    @id @default(cuid())
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime? @default(now())
+  updatedAt  DateTime? @updatedAt
+
+  @@map("verifications")
+}
+
+// ─────────────────────────────────────────────────────────────
+// FARMER PROFILE
+// ─────────────────────────────────────────────────────────────
+
+model FarmerProfile {
+  id                  String   @id @default(cuid())
+  userId              String   @unique
+  aadhaarNumberMasked String?  // stored masked e.g. XXXX-XXXX-1234
+  village             String?
+  district            String
+  state               String
+  geoLat              Float?
+  geoLng              Float?
+
+  // Trust Score components (cached; recomputed on each order completion)
+  trustScore           Float   @default(100.0)
+  totalDeliveries      Int     @default(0)
+  successfulDeliveries Int     @default(0)
+  qualityMismatchCount Int     @default(0)
+  onTimePct            Float   @default(100.0)
+  complaintCount       Int     @default(0)
+
+  // Nearest assigned collection point
+  collectionPointId String?
+  collectionPoint   CollectionPoint? @relation(fields: [collectionPointId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  listings Listing[]
+  orders   Order[]   @relation("FarmerOrders")
+  payments Payment[] @relation("FarmerPayments")
+
+  @@map("farmer_profiles")
+}
+
+// ─────────────────────────────────────────────────────────────
+// HOTEL PROFILE
+// ─────────────────────────────────────────────────────────────
+
+model HotelProfile {
+  id              String  @id @default(cuid())
+  userId          String  @unique
+  businessName    String
+  gstNumber       String  @unique
+  district        String
+  state           String
+  deliveryAddress String
+  geoLat          Float?
+  geoLng          Float?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user         User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  requirements HotelRequirement[]
+  bids         Bid[]
+  orders       Order[]            @relation("HotelOrders")
+  payments     Payment[]          @relation("HotelPayments")
+
+  @@map("hotel_profiles")
+}
+
+// ─────────────────────────────────────────────────────────────
+// COMMODITY
+// ─────────────────────────────────────────────────────────────
+
+model Commodity {
+  id            String   @id @default(cuid())
+  name          String   @unique
+  category      String   // Vegetable | Grain | Fruit | Spice
+  unit          String   @default("kg")
+  minListingQty Float    @default(20.0) // MOQ configurable by admin
+  marketPrice   Float    // current floor price (seeded/updated by admin)
+  region        String   @default("Maharashtra")
+  imageUrl      String?
+  updatedAt     DateTime @updatedAt
+  createdAt     DateTime @default(now())
+
+  listings             Listing[]
+  requirements         HotelRequirement[]
+  marketPriceSnapshots MarketPriceSnapshot[]
+
+  @@map("commodities")
+}
+
+// ─────────────────────────────────────────────────────────────
+// PRODUCE LISTING
+// ─────────────────────────────────────────────────────────────
+
+model Listing {
+  id              String        @id @default(cuid())
+  farmerId        String
+  commodityId     String
+  quantity        Float         // in commodity unit (kg)
+  pricePerUnit    Float         // must be >= Commodity.marketPrice (enforced in service + DB check)
+  harvestDate     DateTime
+  description     String?
+  images          String[]      // Cloudinary URLs
+  videos          String[]      // Cloudinary URLs
+  aiQualityScore  Float?        // Stage 1 AI score (0–100)
+  aiQualityNotes  String?
+  status          ListingStatus @default(DRAFT)
+  collectionPointId String?
+  routeId           String?
+  expiresAt         DateTime?
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  farmer          FarmerProfile   @relation(fields: [farmerId], references: [id])
+  commodity       Commodity       @relation(fields: [commodityId], references: [id])
+  collectionPoint CollectionPoint? @relation(fields: [collectionPointId], references: [id])
+  route           Route?           @relation(fields: [routeId], references: [id])
+  bids            Bid[]
+  order           Order?
+
+  @@index([farmerId])
+  @@index([commodityId])
+  @@index([status])
+  @@index([collectionPointId])
+  @@map("listings")
+}
+
+// ─────────────────────────────────────────────────────────────
+// HOTEL REQUIREMENT (demand post)
+// ─────────────────────────────────────────────────────────────
+
+model HotelRequirement {
+  id                 String            @id @default(cuid())
+  hotelId            String
+  commodityId        String
+  quantityNeeded     Float
+  targetPricePerUnit Float
+  deliveryWindowStart DateTime
+  deliveryWindowEnd   DateTime
+  notes              String?
+  status             RequirementStatus @default(OPEN)
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+
+  hotel     HotelProfile @relation(fields: [hotelId], references: [id])
+  commodity Commodity    @relation(fields: [commodityId], references: [id])
+
+  @@index([hotelId])
+  @@index([commodityId])
+  @@index([status])
+  @@map("hotel_requirements")
+}
+
+// ─────────────────────────────────────────────────────────────
+// BID
+// ─────────────────────────────────────────────────────────────
+
+model Bid {
+  id              String    @id @default(cuid())
+  listingId       String
+  hotelId         String
+  bidPricePerUnit Float     // enforced >= marketPrice in service layer
+  quantity        Float
+  message         String?
+  status          BidStatus @default(PENDING)
+  expiresAt       DateTime
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  listing Listing      @relation(fields: [listingId], references: [id])
+  hotel   HotelProfile @relation(fields: [hotelId], references: [id])
+  order   Order?
+
+  @@index([listingId])
+  @@index([hotelId])
+  @@index([status])
+  @@map("bids")
+}
+
+// ─────────────────────────────────────────────────────────────
+// ORDER
+// ─────────────────────────────────────────────────────────────
+
+model Order {
+  id                   String      @id @default(cuid())
+  listingId            String      @unique
+  bidId                String      @unique
+  farmerId             String
+  hotelId              String
+  quantity             Float
+  agreedPricePerUnit   Float
+  farmerTransportShare Float       @default(0)
+  platformCommission   Float       @default(0)
+  totalFarmerPayout    Float       @default(0)
+  status               OrderStatus @default(CREATED)
+  hotelConfirmedAt     DateTime?
+  paymentAutoReleaseAt DateTime?
+  routeId              String?
+  createdAt            DateTime    @default(now())
+  updatedAt            DateTime    @updatedAt
+
+  listing       Listing       @relation(fields: [listingId], references: [id])
+  bid           Bid           @relation(fields: [bidId], references: [id])
+  farmer        FarmerProfile @relation("FarmerOrders", fields: [farmerId], references: [id])
+  hotel         HotelProfile  @relation("HotelOrders", fields: [hotelId], references: [id])
+  route         Route?        @relation(fields: [routeId], references: [id])
+  qualityChecks QualityCheck[]
+  payment       Payment?
+  reviews       Review[]
+
+  @@index([farmerId])
+  @@index([hotelId])
+  @@index([status])
+  @@map("orders")
+}
+
+// ─────────────────────────────────────────────────────────────
+// QUALITY CHECK
+// ─────────────────────────────────────────────────────────────
+
+model QualityCheck {
+  id             String          @id @default(cuid())
+  orderId        String
+  stage          QualityStage
+  performedById  String?         // null = AI only
+  intakeImages   String[]        // Cloudinary URLs (stage 2 only)
+  aiScore        Float?          // Gemini vision score
+  aiNotes        String?
+  humanVerdict   QualityVerdict?
+  mismatchDetails String?
+  createdAt      DateTime        @default(now())
+
+  order       Order @relation(fields: [orderId], references: [id])
+  performedBy User? @relation("QCPerformedBy", fields: [performedById], references: [id])
+
+  @@index([orderId])
+  @@map("quality_checks")
+}
+
+// ─────────────────────────────────────────────────────────────
+// COLLECTION POINT
+// ─────────────────────────────────────────────────────────────
+
+model CollectionPoint {
+  id               String  @id @default(cuid())
+  name             String
+  address          String
+  geoLat           Float
+  geoLng           Float
+  district         String
+  minDispatchQty   Float   @default(100.0) // kg threshold for truck dispatch
+  isActive         Boolean @default(true)
+
+  farmerProfiles FarmerProfile[]
+  listings       Listing[]
+  routeStops     RouteStop[]
+
+  @@map("collection_points")
+}
+
+// ─────────────────────────────────────────────────────────────
+// TRUCK
+// ─────────────────────────────────────────────────────────────
+
+model Truck {
+  id           String  @id @default(cuid())
+  plateNumber  String  @unique
+  driverName   String
+  driverPhone  String
+  capacityKg   Float   @default(2000.0)
+  isActive     Boolean @default(true)
+
+  routes Route[]
+
+  @@map("trucks")
+}
+
+// ─────────────────────────────────────────────────────────────
+// ROUTE
+// ─────────────────────────────────────────────────────────────
+
+model Route {
+  id               String      @id @default(cuid())
+  name             String
+  scheduledDate    DateTime
+  truckId          String?
+  totalQuantity    Float       @default(0)
+  totalRouteCost   Float       @default(0)
+  status           RouteStatus @default(PLANNED)
+  aiGeneratedPlan  Json?       // route optimizer JSON output
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  truck     Truck?      @relation(fields: [truckId], references: [id])
+  stops     RouteStop[]
+  listings  Listing[]
+  orders    Order[]
+
+  @@map("routes")
+}
+
+model RouteStop {
+  id                String   @id @default(cuid())
+  routeId           String
+  collectionPointId String
+  stopOrder         Int
+  scheduledTime     String?  // e.g. "09:00"
+
+  route           Route           @relation(fields: [routeId], references: [id])
+  collectionPoint CollectionPoint @relation(fields: [collectionPointId], references: [id])
+
+  @@map("route_stops")
+}
+
+// ─────────────────────────────────────────────────────────────
+// PAYMENT
+// ─────────────────────────────────────────────────────────────
+
+model Payment {
+  id                  String        @id @default(cuid())
+  orderId             String        @unique
+  farmerId            String
+  hotelId             String
+  grossAmount         Float
+  commission          Float
+  transportDeduction  Float
+  netToFarmer         Float
+  status              PaymentStatus @default(HELD)
+  releasedAt          DateTime?
+  method              String        @default("simulated_upi")
+  createdAt           DateTime      @default(now())
+
+  order   Order         @relation(fields: [orderId], references: [id])
+  farmer  FarmerProfile @relation("FarmerPayments", fields: [farmerId], references: [id])
+  hotel   HotelProfile  @relation("HotelPayments", fields: [hotelId], references: [id])
+
+  @@map("payments")
+}
+
+// ─────────────────────────────────────────────────────────────
+// REVIEW
+// ─────────────────────────────────────────────────────────────
+
+model Review {
+  id              String   @id @default(cuid())
+  orderId         String
+  reviewerId      String
+  revieweeId      String
+  accuracyRating  Int      // 1–5
+  timelinessRating Int     // 1–5
+  commRating      Int      // 1–5
+  comment         String?
+  createdAt       DateTime @default(now())
+
+  order    Order @relation(fields: [orderId], references: [id])
+  reviewer User  @relation("ReviewGiven", fields: [reviewerId], references: [id])
+  reviewee User  @relation("ReviewReceived", fields: [revieweeId], references: [id])
+
+  @@unique([orderId, reviewerId])
+  @@map("reviews")
+}
+
+// ─────────────────────────────────────────────────────────────
+// NOTIFICATION
+// ─────────────────────────────────────────────────────────────
+
+model Notification {
+  id        String              @id @default(cuid())
+  userId    String
+  type      NotificationType
+  title     String
+  body      String
+  isRead    Boolean             @default(false)
+  channel   NotificationChannel @default(IN_APP)
+  metadata  Json?               // e.g. { orderId, listingId }
+  createdAt DateTime            @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([isRead])
+  @@map("notifications")
+}
+
+// ─────────────────────────────────────────────────────────────
+// WEATHER ALERT (cached per district)
+// ─────────────────────────────────────────────────────────────
+
+model WeatherAlert {
+  id             String   @id @default(cuid())
+  district       String
+  alertType      String   // rain | heatwave | storm | normal
+  forecast       Json     // raw OWM response
+  recommendation String   // "sell_now" | "wait"
+  confidence     Float    @default(0)
+  validUntil     DateTime
+  createdAt      DateTime @default(now())
+
+  @@index([district])
+  @@map("weather_alerts")
+}
+
+// ─────────────────────────────────────────────────────────────
+// MARKET PRICE SNAPSHOT (history for charts)
+// ─────────────────────────────────────────────────────────────
+
+model MarketPriceSnapshot {
+  id           String   @id @default(cuid())
+  commodityId  String
+  region       String
+  pricePerUnit Float
+  source       String   @default("seeded") // seeded | agmarknet
+  recordedAt   DateTime @default(now())
+
+  commodity Commodity @relation(fields: [commodityId], references: [id])
+
+  @@index([commodityId, region, recordedAt(sort: Desc)])
+  @@map("market_price_snapshots")
+}
+
+// ─────────────────────────────────────────────────────────────
+// AUDIT LOG
+// ─────────────────────────────────────────────────────────────
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String
+  action     String   // e.g. "BID_ACCEPTED", "LISTING_CANCELLED"
+  entityType String   // Listing | Order | Bid | User
+  entityId   String
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  actor User @relation(fields: [actorId], references: [id])
+
+  @@index([actorId])
+  @@index([entityType, entityId])
+  @@map("audit_logs")
+}
